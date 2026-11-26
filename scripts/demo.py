@@ -124,4 +124,68 @@ show(
 
 step("10. 总体状态")
 show(c.get("/status"))
-print("\n演示完成：补评答卷收回后成功得到排名。")
+
+# ------------------------------------------------------------
+# 选稿复核：Alpha 领先 Beta 的结论有多依赖选稿？
+# ------------------------------------------------------------
+step("11. 开复核单（Alpha vs Beta，seed=2026），冻结开单时的模型/编辑/实收答卷")
+order = show(
+    c.post(
+        "/review/orders",
+        json={"model_a_id": models["Alpha"], "model_b_id": models["Beta"], "seed": 2026},
+    )
+)
+oid = order["id"]
+assert order["n_manuscripts"] == 8 and order["n_responses_snapshot"] == 9, order
+print("64 轮、每批 8 轮共 8 批；抽样只由 (种子, 轮号) 决定")
+
+step("12. 分批复核：先乱序提交 3 批，同批重试只计一次")
+for bi in (2, 0, 4):
+    body = show(c.post(f"/review/orders/{oid}/batches", json={"batch_index": bi}))
+    assert body["status"] == "done" and len(body["rounds"]) == 8
+retry = show(c.post(f"/review/orders/{oid}/batches", json={"batch_index": 0}))
+assert len(retry["rounds"]) == 8
+st = show(c.get(f"/review/orders/{oid}"))
+assert st["summary"]["completed_rounds"] == 24
+assert st["data_changed"] is False
+
+step("13. 凑齐剩余批次，得到 Alpha 领先比例的上下界")
+for bi in range(8):
+    if any(b["batch_index"] == bi and b["status"] == "done" for b in st["batches"]):
+        continue
+    show(c.post(f"/review/orders/{oid}/batches", json={"batch_index": bi}))
+st = show(c.get(f"/review/orders/{oid}"))
+s = st["summary"]
+assert s["complete"] and s["completed_rounds"] == 64
+assert abs(s["lower_bound"] - s["n_lead"] / 64) < 1e-12
+assert abs(s["upper_bound"] - (s["n_lead"] + s["n_unknown"]) / 64) < 1e-12
+print(
+    f"Alpha 领先比例：下界={s['lower_bound']:.4f}（未知当未领先）"
+    f" 上界={s['upper_bound']:.4f}（未知当领先）；"
+    f"lead={s['n_lead']} not_lead={s['n_not_lead']} unknown={s['n_unknown']}"
+)
+
+step("14. 补收一份新答卷：旧单提示数据已变且结果冻结，新单才纳入新答卷")
+show(
+    c.post(
+        "/responses",
+        json={
+            "manuscript_id": "MS-001",
+            "editor_id": editors["Eva"],
+            "left_model_id": models["Alpha"],
+            "right_model_id": models["Beta"],
+            "winner": "left",
+        },
+    )
+)
+st2 = show(c.get(f"/review/orders/{oid}"))
+assert st2["data_changed"] is True
+print(st2["note"])
+new_order = show(
+    c.post(
+        "/review/orders",
+        json={"model_a_id": models["Alpha"], "model_b_id": models["Beta"], "seed": 2026},
+    )
+)
+assert new_order["n_responses_snapshot"] == 10
+print("\n演示完成：分批复核、幂等重试、数据变化提示与新单纳入均验证通过。")

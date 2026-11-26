@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 from . import models, schemas
 from .bt import build_param_space, design_matrix, fit_bradley_terry, matrix_rank
 from .db import Base, engine, get_db
+from .review_api import router as review_router
 from .scheduler import MAX_CANDIDATES, build_plan
 
 
@@ -35,6 +36,8 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan,
 )
+
+app.include_router(review_router)
 
 
 # ---------------------------------------------------------------- 工具函数
@@ -421,6 +424,9 @@ def status(db: Session = Depends(get_db)):
 @app.post("/admin/reset", tags=["管理"])
 def reset(db: Session = Depends(get_db)):
     """清空全部数据（演示/调试用）。"""
+    db.query(models.ReviewRound).delete()
+    db.query(models.ReviewBatch).delete()
+    db.query(models.ReviewOrder).delete()
     db.query(models.Match).delete()
     db.query(models.Editor).delete()
     db.query(models.Model).delete()

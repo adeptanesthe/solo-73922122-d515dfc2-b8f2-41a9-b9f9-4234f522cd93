@@ -89,6 +89,52 @@ python3 scripts/demo.py             # 对运行中的服务做端到端演示
 撤回流程也可在 /docs 演示：`POST /matches` 发出一场 → `POST /matches/{id}/withdraw`
 撤回 → 对该场次 `submit` 返回 409（旧答卷无效）→ 同一原稿可重新 `POST /matches`。
 
+## 选稿复核：领先结论有多依赖选稿？
+
+编辑部想知道"模型 A 领先模型 B"的结论对选稿是否稳健。复核功能对开单时刻的数据
+做 **64 轮有放回 bootstrap**，每轮重新拟合 Bradley–Terry（`l2=0.1`），统计 A 的领先比例。
+
+### 规则
+
+- **开单即冻结**：`POST /review/orders` 指定两款模型与随机种子，快照当时的模型、编辑
+  和**实收答卷**（限 2～12 篇原稿、至多 300 份答卷，否则 422）。之后新收答卷不影响
+  本单，只纳入新单。
+- **抽样**：共 64 轮，每轮有放回抽取与原稿数相同数量的稿件；**每抽中一次，该稿的
+  全部答卷计入一次**（重复抽中即重复计入）。抽样只由 `(种子, 轮号)` 决定，
+  与批次和提交顺序无关。
+- **可辨识性**：按**该轮设计矩阵的行空间**判断 A−B 分差能否辨识（对比方向落在
+  行空间内才可辨识）；不能辨识的轮次记为 `unknown`，不做拟合。
+- **分批提交**：每批 8 轮共 8 批（`POST /review/orders/{id}/batches`）。同批重试
+  只计一次（结果确定性地一致，直接返回已存结果）；**拟合失败的批次整批不计**，
+  标记 `failed` 后可重跑。
+- **重启续跑**：订单、快照、批次状态与每轮结果都落库，服务重启后接着做即可。
+- **查询**：`GET /review/orders/{id}` 显示已完成轮数与各批状态；当前实收答卷与开单
+  快照不同时 `data_changed=true` 并给出中文提示。
+- **上下界**：凑齐 64 轮后给出 A 领先比例的下界（未知当作**未领先**）与上界
+  （未知当作**领先**）。
+
+### /docs 演示（也可运行 `python3 scripts/demo.py`，步骤 11–14）
+
+1. 按上文完成登记与答卷录入（需要 2 篇以上原稿的实收答卷）。
+2. `POST /review/orders`，body：
+   ```json
+   {"model_a_id": 1, "model_b_id": 2, "seed": 2026}
+   ```
+   返回订单 id、快照原稿数/答卷数、快照指纹。
+3. 对 `batch_index = 0..7` 依次（可乱序）调用
+   `POST /review/orders/{id}/batches`，body `{"batch_index": 0}`；
+   每批返回 8 轮的抽样稿件、秩、是否可辨识、两模型分数与结论
+   （`lead` / `not_lead` / `unknown`）。对同一批重复调用可验证幂等。
+4. `GET /review/orders/{id}` 查看进度；凑齐后 `summary` 给出领先比例上下界，
+   例如演示数据（Beta 整体强于 Alpha）得到：
+   ```json
+   {"completed_rounds": 64, "n_lead": 0, "n_not_lead": 63, "n_unknown": 1,
+    "lower_bound": 0.0, "upper_bound": 0.015625, "complete": true}
+   ```
+5. 再 `POST /responses` 补收一份答卷后重新查询：`data_changed=true`、
+   `note` 提示数据已变，但该单 64 轮结果保持冻结；另开新单才会纳入新答卷。
+6. `GET /review/orders/{id}/rounds` 查看每轮明细（抽中的稿件序列与拟合分数）。
+
 ## API 一览
 
 | 方法 | 路径 | 说明 |
@@ -103,7 +149,12 @@ python3 scripts/demo.py             # 对运行中的服务做端到端演示
 | GET | `/ranking` | 满秩→排名与偏置；不满秩→补发计划/最高可达秩 |
 | POST | `/schedule/apply` | 按补发计划发出场次 |
 | GET | `/manuscripts` `/status` | 原稿占用情况 / 总体状态 |
-| POST | `/admin/reset` | 清空数据（演示用） |
+| POST | `/review/orders` | 开复核单（冻结模型/编辑/实收答卷快照） |
+| GET | `/review/orders` | 复核单列表 |
+| GET | `/review/orders/{id}` | 复核进度、领先比例上下界、数据是否已变 |
+| POST | `/review/orders/{id}/batches` | 按批提交（每批 8 轮，幂等、失败可重跑） |
+| GET | `/review/orders/{id}/rounds` | 已完成轮次明细（抽样稿件、分数、结论） |
+| POST | `/admin/reset` | 清空数据（演示用，含复核单） |
 
 ## 设计说明
 
@@ -114,6 +165,14 @@ python3 scripts/demo.py             # 对运行中的服务做端到端演示
   候选全部收齐后能达到的最高秩。
 - **拟合**：`scipy.optimize`（L-BFGS）最小化负对数似然 + `l2/2·||θ||²`，
   解析梯度；L2 保证可分离数据下解仍有限唯一。
+- **复核快照与确定性**：开单时把模型、编辑、实收答卷序列化为 JSON 快照存库
+  （含 sha256 指纹用于"数据已变"提示）；每轮随机流由
+  `np.random.SeedSequence([seed, round_index])` 派生，与批次/提交顺序无关，
+  同批重试结果必然一致。
+- **复核可辨识性**：对该轮设计矩阵做 SVD 取行空间正交基，检查对比方向
+  `score(A)−score(B)` 在行空间正交补上的投影是否为 0；不可辨识则跳过拟合记
+  `unknown`。拟合 `success=False` 的轮次令整批回滚（不写任何轮次行），批次标
+  `failed` 可重跑。
 - **存储**：SQLAlchemy + SQLite（Compose 中挂卷 `/data` 持久化），
   `DATABASE_URL` 可换成其他数据库。
 

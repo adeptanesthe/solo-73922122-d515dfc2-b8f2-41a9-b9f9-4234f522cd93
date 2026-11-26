@@ -83,6 +83,42 @@ def null_space(X: np.ndarray) -> np.ndarray:
     return _null_space(X)
 
 
+def contrast_vector(model_a_id: int, model_b_id: int, ps: ParamSpace) -> np.ndarray:
+    """两个模型分数差 score(a) - score(b) 在参数空间中的方向向量。
+
+    参照模型没有自己的列（分数固定为 0），因此其贡献为 0。
+    """
+    v = np.zeros(ps.n_params)
+    col_a = ps.score_col.get(model_a_id)
+    if col_a is not None:
+        v[col_a] += 1.0
+    col_b = ps.score_col.get(model_b_id)
+    if col_b is not None:
+        v[col_b] -= 1.0
+    return v
+
+
+def contrast_identifiable(X: np.ndarray, contrast: np.ndarray, tol: float | None = None) -> bool:
+    """判断对比方向是否落在设计矩阵 X 的行空间里（即分差能否由数据辨识）。
+
+    若 v 属于 row(X)，则 v 在行空间正交补上的投影长度为 0。
+    对 X 做 SVD：X = U Σ Vᵀ，行空间由非零奇异值对应的 V 列张成。
+    """
+    if contrast.shape[0] == 0 or not np.any(contrast):
+        return False
+    if X.shape[0] == 0:
+        return False
+    _, singular, vt = np.linalg.svd(X, full_matrices=True)
+    if tol is None:
+        tol = max(X.shape) * float(singular[0]) * np.finfo(float).eps
+    rank = int(np.sum(singular > tol))
+    if rank == 0:
+        return False
+    row_basis = vt[:rank].T  # p × rank
+    proj = row_basis @ (row_basis.T @ contrast)
+    return bool(np.linalg.norm(contrast - proj) <= tol * max(1.0, np.linalg.norm(contrast)))
+
+
 @dataclass
 class FitResult:
     theta: np.ndarray
